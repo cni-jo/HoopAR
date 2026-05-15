@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sports Pathway - HoopAR</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700;900&family=Roboto+Mono:wght@500;700&display=swap');
+        
+        * { box-sizing: border-box; }
+        body { margin: 0; padding: 0; overflow: hidden; background: #000; font-family: 'Google Sans', sans-serif; color: white; }
+        
+        #app-container { 
+            position: relative; 
+            width: 100vw; 
+            height: 100vh; 
+            perspective: 2500px; 
+        }
+        
+        /* Fixed Camera Layering: video is the foundation */
+        video { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); opacity: 0.6; z-index: 0; }
+        canvas#ar-ui { position: absolute; width: 100%; height: 100%; z-index: 10; pointer-events: none; }
+        #three-canvas { position: absolute; width: 100%; height: 100%; z-index: 20; pointer-events: none; }
+        
+        /* SPATIAL BACKPLATE: Google Spatial UI Guidelines */
+        .glass-plate { 
+            background: rgba(18, 18, 18, 0.92); 
+            backdrop-filter: blur(50px) saturate(180%);
+            border: 2px solid rgba(66, 133, 244, 0.4); 
+            box-shadow: 0 40px 100px rgba(0, 0, 0, 0.8), inset 0 1px 2px rgba(255,255,255,0.1);
+            border-radius: 48px;
+            transform-style: preserve-3d;
+        }
+        
+        /* Perspective Panes */
+        .side-pane-left { transform: rotateY(18deg) translateZ(30px); transform-origin: left center; }
+        .side-pane-right { transform: rotateY(-18deg) translateZ(30px); transform-origin: right center; }
+        
+        .mono { font-family: 'Roboto Mono', monospace; }
+        
+        /* MATH LABELS */
+        .math-flex-label {
+            font-size: 18px;
+            font-weight: 900;
+            letter-spacing: 0.3em;
+            color: #4285F4;
+            text-transform: uppercase;
+            margin-bottom: 16px;
+            display: block;
+            opacity: 0.9;
+        }
+
+        /* SECTION TITLES */
+        .section-title {
+            font-size: 48px;
+            font-weight: 900;
+            letter-spacing: -0.01em;
+            color: #FF6B00;
+            text-transform: uppercase;
+            border-bottom: 6px solid rgba(255, 107, 0, 0.3);
+            display: inline-block;
+            margin-bottom: 32px;
+            line-height: 1.1;
+        }
+
+        /* Material Design 3 Speech Bubble: High Visibility White */
+        .coach-popup {
+            position: relative;
+            background: #FFFFFF;
+            color: #121212;
+            border-radius: 56px;
+            box-shadow: 0 40px 120px rgba(0,0,0,0.8);
+            border: 4px solid #FF6B00;
+            transform: translateZ(150px);
+            padding: 3rem;
+        }
+        .coach-popup::after {
+            content: '';
+            position: absolute;
+            bottom: -24px;
+            left: 50%;
+            transform: translateX(-50%);
+            border-width: 24px 32px 0;
+            border-style: solid;
+            border-color: #FFFFFF transparent transparent;
+        }
+        
+        @keyframes lock-pulse {
+            0% { border-color: rgba(66, 133, 244, 0.4); box-shadow: 0 0 20px rgba(66, 133, 244, 0.1); }
+            50% { border-color: #4285F4; box-shadow: 0 0 80px rgba(66, 133, 244, 0.4); }
+            100% { border-color: rgba(66, 133, 244, 0.4); box-shadow: 0 0 20px rgba(66, 133, 244, 0.1); }
+        }
+        .active-state { animation: lock-pulse 2s ease-in-out infinite; }
+        
+        .eval-view { 
+            animation: xr-zoom 0.7s cubic-bezier(0.19, 1, 0.22, 1) forwards;
+            background: rgba(0, 0, 0, 0.95);
+        }
+        @keyframes xr-zoom {
+            0% { transform: translate(-50%, -50%) scale(0.6) translateZ(-400px); opacity: 0; }
+            100% { transform: translate(-50%, -50%) scale(1) translateZ(0); opacity: 1; }
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // ═══════════════════════════════════════════════════════════════════════════════
+        // CONCEPT 1: BASIS TRANSFORMATION CONSTANTS
+        // ═══════════════════════════════════════════════════════════════════════════════
+        // THE PROBLEM WE'RE SOLVING:
+        // Your webcam thinks in percentages: "I see your hand at 50% across, 30% down"
+        // But Three.js thinks in meters: "I need to know it's 1.2 meters right, 0.5 meters up"
+        //
+        // THE SOLUTION:
+        // We multiply the percentage by the physical width of the camera's field of view
+        // at a standard distance (approx 16.5 meters wide) to map 2D units to 3D world space.
+        const FOV_WIDTH = 16.5; 
+        const FOV_HEIGHT = 10.0;
+
+        const App = () => {
+            const videoRef = useRef(null);
+            const canvasRef = useRef(null);
+            const threeRef = useRef(null);
+
+            const [phase, setPhase] = useState('CALIBRATE'); 
+            const [dominant, setDominant] = useState(null);
+            const [armMetrics, setArmMetrics] = useState({ length: 0, scale: 1 });
+            const [gates, setGates] = useState({ elbow: false, guide: false, pocket: false });
+            const [evaluation, setEvaluation] = useState(null);
+            const [isLocked, setIsLocked] = useState(false);
+            const [kineticEnergy, setKineticEnergy] = useState(0);
+            const [correction, setCorrection] = useState("AWAITING INITIALIZATION");
+            
+            const [stats, setStats] = useState({
+                attempted: 0, made: 0, total: 0, percentage: 0, accuracy: 0, formPoints: 0
+            });
+
+            const engine = useRef({
+                ball: null, scene: null, renderer: null, camera: null, rim: null,
+                lockProgress: 0, isSimulating: false, isReviewing: false, 
+                lastWristY: 0, lastNoseY: 0, internalPhase: 'CALIBRATE'
+            });
+
+            useEffect(() => {
+                const scene = new THREE.Scene();
+                const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+                const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                threeRef.current.appendChild(renderer.domElement);
+
+                // Regulation Basketball Orange (NBA Specs)
+                const ball = new THREE.Mesh(
+                    new THREE.SphereGeometry(1, 48, 48),
+                    new THREE.MeshPhongMaterial({ color: 0xFF6B00, shininess: 40, emissive: 0x220500 })
+                );
+                ball.visible = false;
+                scene.add(ball);
+
+                const rimGeo = new THREE.TorusGeometry(1.2, 0.12, 16, 100);
+                const rimMat = new THREE.MeshStandardMaterial({ color: 0xff4d00, emissive: 0xff2200, transparent: true, opacity: 0.4 });
+                const rim = new THREE.Mesh(rimGeo, rimMat);
+                rim.rotation.x = Math.PI / 2;
+                rim.position.set(0, 3.05, -12); 
+                scene.add(rim);
+
+                scene.add(new THREE.AmbientLight(0xffffff, 1.5));
+                const light = new THREE.PointLight(0xffffff, 1.2);
+                light.position.set(5, 15, 10);
+                scene.add(light);
+                
+                camera.position.z = 15; 
+
+                engine.current = { ...engine.current, scene, camera, renderer, ball, rim };
+
+                const pose = new Pose({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}` });
+                pose.setOptions({ modelComplexity: 1, smoothLandmarks: true, minDetectionConfidence: 0.7 });
+                pose.onResults(onResults);
+
+                const cam = new Camera(videoRef.current, {
+                    onFrame: async () => { await pose.send({ image: videoRef.current }); },
+                    width: 1280, height: 720
+                });
+                cam.start();
+
+                const animate = () => {
+                    if (engine.current.renderer) engine.current.renderer.render(engine.current.scene, engine.current.camera);
+                    requestAnimationFrame(animate);
+                };
+                animate();
+            }, []);
+
+            const onResults = (results) => {
+                if (!results.poseLandmarks || !canvasRef.current) return;
+                const lm = results.poseLandmarks;
+                const ctx = canvasRef.current.getContext('2d');
+                const w = canvasRef.current.width = window.innerWidth;
+                const h = canvasRef.current.height = window.innerHeight;
+                ctx.clearRect(0, 0, w, h);
+
+                const e = engine.current;
+                const mirrorX = (x) => (1 - x) * w;
+                const screenY = (y) => y * h;
+
+                // ═══════════════════════════════════════════════════════════════════════════
+                // CONCEPT 1: BASIS TRANSFORMATION TO CARTESIAN METERS
+                // ═══════════════════════════════════════════════════════════════════════════
+                // worldX = (0.5 - normalizedX) * FOV_WIDTH
+                // This shifts the origin from the top-left (0,0) to the center (0,0,0)
+                const threeX = (x) => (0.5 - x) * FOV_WIDTH; 
+                const threeY = (y) => (0.5 - y) * FOV_HEIGHT;
+
+                const rW = lm[16], lW = lm[15], nose = lm[0];
+                const rS = lm[12], lS = lm[11], rE = lm[14], lE = lm[13];
+                const rPinky = lm[18], rIndex = lm[20], lPinky = lm[17], lIndex = lm[19];
+
+                // PRECISION ANCHORING: Hand centroid (weighted finger bases)
+                // We use a blend of the wrist and knuckles to ensure the ball stays in the palm.
+                const rPalm = { x: (rW.x * 0.4 + rPinky.x * 0.3 + rIndex.x * 0.3), y: (rW.y * 0.4 + rPinky.y * 0.3 + rIndex.y * 0.3) };
+                const lPalm = { x: (lW.x * 0.4 + lPinky.x * 0.3 + lIndex.x * 0.3), y: (lW.y * 0.4 + lPinky.y * 0.3 + lIndex.y * 0.3) };
+
+                if (e.internalPhase === 'CALIBRATE') {
+                    ctx.save();
+                    ctx.shadowBlur = 50; ctx.shadowColor = "rgba(66, 133, 244, 0.6)";
+                    ctx.font = "180px Arial"; ctx.textAlign = "center";
+                    ctx.fillText("👋", mirrorX(nose.x), screenY(nose.y) - 200);
+                    ctx.restore();
+                    setCorrection("HIGH-FIVE THE CAMERA");
+
+                    if (rW.y < nose.y || lW.y < nose.y) {
+                        e.dominant = rW.y < lW.y ? 'RIGHT' : 'LEFT';
+                        setDominant(e.dominant); e.internalPhase = 'STRETCH'; setPhase('STRETCH');
+                    }
+                }
+
+                else if (e.internalPhase === 'STRETCH') {
+                    const shoulder = e.dominant === 'RIGHT' ? rS : lS;
+                    const wrist = e.dominant === 'RIGHT' ? rW : lW;
+                    const hDist = Math.abs(shoulder.x - wrist.x);
+                    const cm = (hDist * 220).toFixed(1); 
+                    setCorrection("STRETCH TO CALIBRATE");
+                    drawAppleRuler(ctx, shoulder, wrist, cm, mirrorX, screenY, e.lockProgress);
+                    
+                    if (hDist > 0.22) {
+                        e.lockProgress += 2.5; 
+                        if (e.lockProgress >= 100) {
+                            const ballRadiusCm = 12.13;
+                            // Multiplier adjusted to 5.2 for precise proportional representation relative to limb length
+                            const finalBallScale = (ballRadiusCm / parseFloat(cm)) * 5.2; 
+                            setArmMetrics({ length: cm, scale: finalBallScale });
+                            e.ball.scale.set(finalBallScale, finalBallScale, finalBallScale);
+                            e.internalPhase = 'READY'; setPhase('READY'); e.ball.visible = true;
+                        }
+                    } else { e.lockProgress = Math.max(0, e.lockProgress - 1.5); }
+                }
+
+                else if (e.internalPhase === 'READY') {
+                    const wrist = e.dominant === 'RIGHT' ? rW : lW;
+                    const palm = e.dominant === 'RIGHT' ? rPalm : lPalm;
+                    const guide = e.dominant === 'RIGHT' ? lW : rW;
+                    const shldr = e.dominant === 'RIGHT' ? rS : lS;
+                    const elbw = e.dominant === 'RIGHT' ? rE : lE;
+
+                    // PRECISION ANCHORING: Seated in palm corridor
+                    const anchorX = palm.x;
+                    const anchorY = palm.y;
+
+                    if (!e.isSimulating && !e.isReviewing) {
+                        e.ball.position.x = threeX(anchorX); 
+                        e.ball.position.y = threeY(anchorY); 
+                        e.ball.position.z = 0;
+                    }
+
+                    const pocketX = mirrorX(nose.x + (e.dominant === 'RIGHT' ? -0.05 : 0.05));
+                    const pocketY = screenY(nose.y - 0.08); 
+                    const wristSX = mirrorX(wrist.x), wristSY = screenY(wrist.y);
+                    const inPocket = (wristSX > pocketX - 100 && wristSX < pocketX + 100) && (wristSY > pocketY - 120 && wristSY < pocketY + 120);
+
+                    const elbowAngle = calculateAngle(shldr, elbw, wrist);
+                    const elbowPass = elbowAngle < 115;
+                    const guideDist = Math.hypot(wrist.x - guide.x, wrist.y - guide.y);
+                    const guidePass = guideDist < 0.22;
+
+                    // ═══════════════════════════════════════════════════════════════════════════
+                    // CONCEPT 2: GALILEAN INVARIANCE (Subtracting Body Reference Frame)
+                    // ═══════════════════════════════════════════════════════════════════════════
+                    // THE PROBLEM: In a jump shot, the body and hand move up together.
+                    // We must subtract the "Train Speed" (Body) from the hand to find the true Flick.
+                    const bodyVel = e.lastNoseY - nose.y; 
+                    const wristVel = e.lastWristY - wrist.y;
+                    const relVel = wristVel - bodyVel; 
+                    
+                    setKineticEnergy(Math.max(0, bodyVel * 2200));
+
+                    const allPassed = inPocket && elbowPass && guidePass;
+                    setGates({ elbow: elbowPass, guide: guidePass, pocket: inPocket });
+                    
+                    if (!e.isSimulating && !e.isReviewing) {
+                        setIsLocked(allPassed);
+                        if (!inPocket) setCorrection("LIFT BALL TO POCKET");
+                        else if (!elbowPass) setCorrection("TUCK YOUR ELBOW");
+                        else if (!guidePass) setCorrection("STABILIZE WITH GUIDE");
+                        else setCorrection("FORM OPTIMAL! RELEASE");
+                    }
+
+                    drawPocketVisualizer(ctx, pocketX, pocketY, 200, 240, inPocket);
+
+                    if (allPassed && !e.isSimulating && !e.isReviewing) {
+                        drawReadyPulse(ctx, wristSX, wristSY);
+                        if (relVel > 0.025 && wrist.y < nose.y) {
+                            triggerLaunch(threeX(anchorX), threeY(anchorY), bodyVel, wrist.y, elbowAngle);
+                        }
+                    } 
+                    e.lastWristY = wrist.y; e.lastNoseY = nose.y;
+                }
+
+                renderBroadcastSkeleton(ctx, lm, mirrorX, screenY);
+            };
+
+            const triggerLaunch = (x, y, jumpVel, releaseY, ang) => {
+                const e = engine.current;
+                if (e.isSimulating) return;
+                e.isSimulating = true;
+                setIsLocked(false);
+
+                const targetZ = -15; const vz = -18; const t = targetZ / vz; 
+                const g = -14.0; // MAJESTIC ARC GRAVITY
+                
+                const ideal = 50 + (releaseY - 0.5) * 15;
+                const diff = ang - ideal;
+                const isElite = Math.abs(diff) < 5;
+
+                let vx = -x / t; 
+                let vy = isElite ? (3.05 - y - (0.5 * g * t * t)) / t : 10 + (jumpVel * 45);
+
+                let pos = { x, y, z: 0 }, vel = { x: vx, y: vy, z: vz };
+                let made = false;
+
+                // ═══════════════════════════════════════════════════════════════════════════
+                // CONCEPT 3: RK4 NUMERICAL SOLVER
+                // ═══════════════════════════════════════════════════════════════════════════
+                // Instead of assuming acceleration is constant, we "peek" 4 times per frame
+                // and blend the observations to ensure a perfectly smooth NASA-grade arc.
+                const loop = setInterval(() => {
+                    const dt = 0.035;
+                    const k1 = vel.y; const k2 = vel.y + (0.5 * g * dt); const k3 = vel.y + (0.5 * g * dt); const k4 = vel.y + (g * dt);
+                    const avgY = (k1 + 2*k2 + 2*k3 + k4) / 6;
+                    pos.x += vel.x * dt; pos.y += avgY * dt; pos.z += vel.z * dt; vel.y += g * dt;
+                    e.ball.position.set(pos.x, pos.y, pos.z);
+                    
+                    if (Math.abs(pos.y - 3.05) < 1.0 && Math.hypot(pos.x, pos.z + 13.8) < 1.4 && vel.y < 0) {
+                        if (!made) {
+                            made = true; e.rim.material.color.setHex(0x4ade80); e.rim.material.opacity = 1;
+                        }
+                    }
+
+                    if (pos.y < -5 || pos.z < -22) { 
+                        clearInterval(loop); 
+                        e.isSimulating = false; e.isReviewing = true; e.ball.visible = false; 
+                        const qual = isElite ? "ELITE" : Math.abs(diff) < 9 ? "GOOD" : "ADJUST";
+                        
+                        setStats(prev => {
+                            const newTotal = prev.total + 1;
+                            const newMade = made ? prev.made + 1 : prev.made;
+                            const newForm = (qual === "ELITE" || qual === "GOOD") ? prev.formPoints + 1 : prev.formPoints;
+                            return { attempted: newTotal, made: newMade, total: newTotal, 
+                                     percentage: Math.round((newMade/newTotal)*100), accuracy: Math.round((newForm/newTotal)*100), formPoints: newForm };
+                        });
+
+                        setEvaluation({ quality: qual, angle: Math.round(ang), ideal: Math.round(ideal), success: made });
+                        if (made) setCorrection("PERFECT SWISH");
+                        else setCorrection(diff > 5 ? "ARC TOO HIGH" : diff < -5 ? "TOO FLAT! AIM HIGHER" : "MISS! CHECK DIRECTION");
+
+                        setTimeout(() => {
+                            setEvaluation(null); e.isReviewing = false; e.ball.visible = true;
+                            e.rim.material.color.setHex(0xff4d00); e.rim.material.opacity = 0.4;
+                        }, 2200);
+                    }
+                }, 30);
+            };
+
+            const drawPocketVisualizer = (ctx, x, y, w, h, active) => {
+                ctx.save();
+                ctx.strokeStyle = active ? '#4285F4' : 'rgba(255,255,255,0.2)';
+                ctx.lineWidth = active ? 6 : 2;
+                ctx.strokeRect(x - w/2, y - h/2, w, h);
+                ctx.restore();
+            };
+
+            const drawAppleRuler = (ctx, p1, p2, val, mx, sy, prg) => {
+                const x1 = mx(p1.x), y1 = sy(p1.y), x2 = mx(p2.x), y2 = sy(p2.y);
+                ctx.strokeStyle = '#4285F4'; ctx.lineWidth = 10; ctx.setLineDash([15, 10]);
+                ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = '#fff'; ctx.font = 'bold 90px Roboto Mono'; ctx.textAlign = 'center';
+                ctx.fillText(`${val}cm`, (x1 + x2) / 2, (y1 + y2) / 2 - 50);
+                
+                ctx.beginPath(); ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.lineWidth = 12;
+                ctx.arc(x2, y2, 85, 0, Math.PI * 2); ctx.stroke();
+                ctx.beginPath(); ctx.strokeStyle = '#4285F4'; ctx.lineWidth = 18;
+                ctx.arc(x2, y2, 85, -Math.PI/2, (-Math.PI/2) + (Math.PI * 2 * (prg / 100))); ctx.stroke();
+            };
+
+            const drawReadyPulse = (ctx, x, y) => {
+                const r = (Date.now() % 1000) / 1000 * 120;
+                ctx.strokeStyle = `rgba(66, 133, 244, ${1 - (r/120)})`; ctx.lineWidth = 5;
+                ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.stroke();
+            };
+
+            const renderBroadcastSkeleton = (ctx, lm, mx, sy) => {
+                const drawLine = (p1, p2, color) => {
+                    ctx.strokeStyle = color; ctx.lineWidth = 20; 
+                    ctx.lineCap = 'round';
+                    ctx.beginPath(); ctx.moveTo(mx(lm[p1].x), sy(lm[p1].y)); ctx.lineTo(mx(lm[p2].x), sy(lm[p2].y)); ctx.stroke();
+                };
+                // Right Arm
+                drawLine(12, 14, 'rgba(255, 107, 0, 0.6)'); 
+                drawLine(14, 16, 'rgba(255, 107, 0, 0.6)');
+                // Left Arm 
+                drawLine(11, 13, 'rgba(255, 255, 255, 0.3)'); 
+                drawLine(13, 15, 'rgba(255, 255, 255, 0.3)');
+                // Torso
+                drawLine(11, 12, 'rgba(66, 133, 244, 0.4)'); 
+
+                [11, 12, 13, 14, 15, 16].forEach(i => {
+                    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(mx(lm[i].x), sy(lm[i].y), 10, 0, Math.PI*2); ctx.fill();
+                    ctx.strokeStyle = '#4285F4'; ctx.lineWidth = 3; ctx.stroke();
+                });
+            };
+
+            const calculateAngle = (p1, p2, p3) => {
+                const a = Math.hypot(p2.x-p3.x, p2.y-p3.y), b = Math.hypot(p1.x-p3.x, p1.y-p3.y), c = Math.hypot(p1.x-p2.x, p1.y-p2.y);
+                return Math.acos((a*a + c*c - b*b) / (2*a*c)) * (180/Math.PI);
+            };
+
+            return (
+                <div id="app-container">
+                    <video ref={videoRef} id="webcam" playsInline />
+                    <canvas id="ar-ui" ref={canvasRef} />
+                    <div id="three-canvas" ref={threeRef} />
+
+                    {/* TOP CENTER: SYSTEM STATUS */}
+                    <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 w-[480px]">
+                        <div className={`px-12 py-6 rounded-full border transition-all text-center glass-plate ${
+                            isLocked ? 'active-state border-[#4285F4] text-white' : 'border-white/10 text-white/40'
+                        }`}>
+                            <span className="math-flex-label">Basis Synchronization</span>
+                            <span className="text-4xl font-black uppercase tracking-[0.25em]">{isLocked ? 'STABLE' : phase}</span>
+                        </div>
+                    </div>
+
+                    {/* TOP RIGHT: PERFORMANCE OVERVIEW */}
+                    <div className="absolute top-12 right-16 z-30 w-[520px]">
+                        <div className="glass-plate side-pane-right p-16 border-r-[15px] border-orange-500">
+                            <span className="math-flex-label">Production Analytics</span>
+                            <h2 className="section-title">Performance Overview</h2>
+                            <table className="w-full text-left">
+                                <tbody className="divide-y divide-white/10">
+                                    <StatRow label="Attempted" value={stats.attempted} />
+                                    <StatRow label="Made" value={stats.made} />
+                                    <StatRow label="Percentage" value={`${stats.percentage}%`} />
+                                    <StatRow label="Form Accuracy" value={`${stats.accuracy}%`} />
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    {/* TOP LEFT: KINETIC GATES */}
+                    <div className="absolute left-16 top-12 w-[620px] space-y-16 z-30 pointer-events-none">
+                        <div className="glass-plate side-pane-left p-16 border-l-[15px] border-blue-600">
+                            <span className="math-flex-label">Galilean Ref: NOSE</span>
+                            <h2 className="section-title">Kinetic Logic Gates</h2>
+                            <div className="space-y-8">
+                                <Gate label="Elbow Tension" active={gates.elbow} />
+                                <Gate label="Guide Support" active={gates.guide} />
+                                <Gate label="Shot Pocket" active={gates.pocket} />
+                            </div>
+                        </div>
+                        
+                        <div className="glass-plate side-pane-left p-12 border-l-[15px] border-cyan-400 flex flex-col overflow-hidden">
+                            <span className="math-flex-label">Biometric Lever Model</span>
+                            <h2 className="section-title" style={{color:'#22d3ee', borderColor:'rgba(34,211,238,0.4)'}}>Ground Power</h2>
+                            <div className="h-6 w-full bg-white/5 rounded-full overflow-hidden mb-12">
+                                <div className="h-full bg-cyan-400 transition-all duration-300 shadow-[0_0_50px_rgba(34,211,238,0.5)]" style={{ width: `${Math.min(100, kineticEnergy)}%` }} />
+                            </div>
+                            <div className="flex justify-between items-end">
+                                <span className="text-[10rem] leading-none font-black mono text-white">{armMetrics.length}</span>
+                                <span className="text-3xl opacity-20 font-black uppercase tracking-[0.4em] mb-4">ARM_CM</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* CENTER EVALUATION OVERLAY */}
+                    {evaluation && (
+                        <div className="absolute top-1/2 left-1/2 glass-plate px-28 py-24 border-[6px] border-blue-500 z-50 text-center eval-view">
+                            <span className="math-flex-label mb-6">Numerical Solver: RK4</span>
+                            <h2 className={`text-[15rem] font-black leading-none mb-4 ${evaluation.quality === "ELITE" ? 'text-green-400' : 'text-blue-500'}`}>{evaluation.quality}</h2>
+                            <p className="text-7xl font-black mb-16 text-orange-500 tracking-tighter italic">{evaluation.success ? "SWISH" : "MISS"}</p>
+                            <div className="space-y-4 border-t border-white/20 pt-16">
+                                <p className="text-6xl font-black uppercase mono tracking-tighter">RELEASE: {evaluation.angle}°</p>
+                                <p className="text-3xl text-white/30 uppercase font-black tracking-[0.5em]">OPTIMAL: {evaluation.ideal}°</p>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* BOTTOM MATERIAL COACH BUBBLE */}
+                    <div className="absolute bottom-24 left-1/2 -translate-x-1/2 w-full max-w-6xl z-30 pointer-events-none px-12">
+                        <div className={`coach-popup text-center transition-all duration-500 ${isLocked ? 'is-active-focus' : ''}`}>
+                            <h3 className="math-flex-label text-black/40 mb-6">Constraint Optimization Loop</h3>
+                            <p className="text-[5.5rem] font-black uppercase tracking-tighter leading-none transition-all">
+                                {correction}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const StatRow = ({ label, value }) => (
+            <tr>
+                <td className="py-10 text-2xl font-black uppercase tracking-widest text-white/50">{label}</td>
+                <td className="py-10 text-right font-black text-white text-8xl mono">{value}</td>
+            </tr>
+        );
+
+        const Gate = ({ label, active }) => (
+            <div className={`flex justify-between items-center px-14 py-12 rounded-[40px] border-4 transition-all duration-300 ${
+                active ? 'border-blue-500 bg-blue-500/20 text-white shadow-[0_0_100px_rgba(66,133,244,0.3)]' : 'border-white/10 bg-white/5 text-white/20'
+            }`}>
+                <span className="text-4xl font-black uppercase tracking-[0.1em]">{label}</span>
+                <span className="text-8xl font-black">{active ? '✓' : '×'}</span>
+            </div>
+        );
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
